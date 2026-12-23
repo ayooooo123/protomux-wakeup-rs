@@ -35,6 +35,11 @@ jobs:
         with:
           repository: ${{ github.repository_owner }}/hypercore-storage-rs
           path: hypercore-storage-rs
+      # hypercore-storage-rs builds on this sibling storage engine.
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/tinyrocks-rs
+          path: tinyrocks-rs
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/hyperschema-rs
