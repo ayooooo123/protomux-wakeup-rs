@@ -145,6 +145,18 @@ fn mux_pair(handshake_hash: [u8; 64]) -> (Mux, Mux) {
     (Mux::new(ar, aw, info(true)), Mux::new(br, bw, info(false)))
 }
 
+/// Runs `f` on a plain OS thread, which has no Tokio runtime, and passes its panic on.
+fn off_runtime<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("off-runtime".into())
+            .spawn_scoped(scope, f)
+            .unwrap()
+            .join()
+    })
+    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -419,6 +431,110 @@ async fn close_then_reopen_wakeup_channel_stays_live() {
         second.opened().await.is_some(),
         "the reopened wakeup channel was rejected"
     );
+}
+
+#[tokio::test]
+async fn add_stream_from_a_plain_thread_serves_the_stream() {
+    let (mux_a, mux_b) = mux_pair([0x51; 64]);
+    let a = Node::new(WakeupOptions::default());
+    let b = Node::new(WakeupOptions::default());
+    // Active before `add_stream`, so A opens its channel from the plain thread too.
+    let a_session = a.session([13; 32], None, true);
+    let b_session = b.session([13; 32], None, true);
+    off_runtime(|| a.swarm.add_stream(&mux_a));
+    b.swarm.add_stream(&mux_b);
+    a.log.wait_for("peeradd").await;
+    b.log.wait_for("peeradd").await;
+
+    a_session.announce_by_stream(&mux_a, &writers());
+    let expected = format!("announce {}", writers_hex(&writers()));
+    assert_eq!(b.log.wait_for("announce ").await, expected);
+    b_session.lookup_by_stream(&mux_b, &Lookup { hash: None });
+    a.log.wait_for("lookup none").await;
+
+    // Only A's pair task sees an open for a topic A does not have.
+    let _unknown = b.session([14; 32], None, true);
+    let expected = format!("wakeup {}", hex(&crypto_discovery_key(&[14; 32])));
+    a.log.wait_for(&expected).await;
+
+    mux_a.destroy();
+    wait_until(|| !a.swarm.has_stream(&mux_a), "stream removal").await;
+}
+
+#[tokio::test]
+async fn gc_started_from_a_plain_thread_tears_down_the_topic() {
+    let options = WakeupOptions {
+        gc_tick_time: Duration::from_millis(10),
+    };
+    let (mux_a, mux_b) = mux_pair([0x52; 64]);
+    let a = Node::new(options);
+    let b = Node::new(WakeupOptions::default());
+    let a_session = a.session([15; 32], None, true);
+    let b_session = b.session([15; 32], None, true);
+    a.swarm.add_stream(&mux_a);
+    b.swarm.add_stream(&mux_b);
+    a.log.wait_for("peeradd").await;
+    b.log.wait_for("peeradd").await;
+    b_session.inactive();
+    a.log.wait_for("peerinactive").await;
+
+    off_runtime(|| a_session.destroy());
+    b.log.wait_for("peerremove").await;
+}
+
+#[test]
+fn add_stream_without_any_runtime_registers_nothing() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (mux_a, mux_b) = {
+        let _entered = runtime.enter();
+        mux_pair([0x53; 64])
+    };
+    let a = Node::new(WakeupOptions::default());
+    let _a_session = a.session([16; 32], None, true);
+    let added = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        a.swarm.add_stream(&mux_a);
+    }));
+    assert!(added.is_err(), "nothing can serve the stream");
+    assert!(!a.swarm.has_stream(&mux_a));
+
+    runtime.block_on(async {
+        let b = Node::new(WakeupOptions::default());
+        let _b_session = b.session([16; 32], None, true);
+        b.swarm.add_stream(&mux_b);
+        a.swarm.add_stream(&mux_a);
+        a.log.wait_for("peeradd").await;
+        b.log.wait_for("peeradd").await;
+    });
+}
+
+#[test]
+fn a_stream_is_not_kept_on_a_runtime_that_shut_down() {
+    let first = tokio::runtime::Runtime::new().unwrap();
+    let a = {
+        let _entered = first.enter();
+        Node::new(WakeupOptions::default())
+    };
+    let a_session = a.session([17; 32], None, true);
+    first.shutdown_timeout(Duration::from_secs(5));
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (mux_a, mux_b) = {
+        let _entered = runtime.enter();
+        mux_pair([0x54; 64])
+    };
+    a.swarm.add_stream(&mux_a);
+    assert!(!a.swarm.has_stream(&mux_a));
+    assert!(!a_session.has_stream(&mux_a));
+
+    runtime.block_on(async {
+        let b = Node::new(WakeupOptions::default());
+        let _b_session = b.session([17; 32], None, true);
+        a.swarm.add_stream(&mux_a);
+        b.swarm.add_stream(&mux_b);
+        assert!(a.swarm.has_stream(&mux_a));
+        a.log.wait_for("peeradd").await;
+        b.log.wait_for("peeradd").await;
+    });
 }
 
 #[tokio::test]

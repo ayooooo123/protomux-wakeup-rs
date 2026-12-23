@@ -3,13 +3,15 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
 use compact_encoding::Codec;
 use hypercore::crypto;
 use protomux::{Channel, ChannelOptions, ChannelSender, Event, Mux, PairRequest};
+use tokio::runtime::Handle;
 use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 
 mod encoding {
     include!(concat!(env!("OUT_DIR"), "/wakeup.rs"));
@@ -163,6 +165,10 @@ impl WakeupSession {
     }
 
     /// Opens a channel for this topic on `mux` (JS `session.addStream`).
+    ///
+    /// # Panics
+    ///
+    /// As [`WakeupSwarm::add_stream`].
     pub fn add_stream(&self, mux: &Mux) {
         let Some(inner) = self.swarm.upgrade() else {
             return;
@@ -297,6 +303,9 @@ impl WakeupSession {
 }
 
 /// A wakeup swarm: one per node, shared by every topic.
+///
+/// Its methods may run on any thread. Tasks go to the caller's Tokio runtime, or, on a thread
+/// without one, to the first runtime this swarm was created or used in.
 pub struct WakeupSwarm {
     inner: Arc<Inner>,
 }
@@ -311,14 +320,17 @@ impl WakeupSwarm {
         onwakeup: impl Fn(&[u8], &Mux) + Send + Sync + 'static,
         options: WakeupOptions,
     ) -> Self {
+        let inner = Inner {
+            state: Mutex::new(State::default()),
+            onwakeup: Box::new(onwakeup),
+            gc_tick: options.gc_tick_time,
+            gc_wake: Notify::new(),
+            runtime: OnceLock::new(),
+        };
+        // Remembers the runtime, if there is one, for calls from threads without one.
+        let _ = inner.runtime();
         Self {
-            inner: Arc::new(Inner {
-                state: Mutex::new(State::default()),
-                onwakeup: Box::new(onwakeup),
-                gc_tick: options.gc_tick_time,
-                gc_running: AtomicBool::new(false),
-                gc_wake: Notify::new(),
-            }),
+            inner: Arc::new(inner),
         }
     }
 
@@ -399,13 +411,24 @@ impl WakeupSwarm {
     }
 
     /// Registers `mux` for wakeup: pairs remote opens and opens active topics.
+    ///
+    /// The stream stays registered until `mux` closes or the runtime serving it shuts down;
+    /// after that [`has_stream`](Self::has_stream) is false and it can be added again.
+    ///
+    /// # Panics
+    ///
+    /// If neither this thread nor any earlier use of the swarm had a Tokio runtime. Nothing is
+    /// registered then.
     pub fn add_stream(&self, mux: &Mux) {
+        let runtime = self.inner.expect_runtime();
         let active_topics = {
             let mut st = self.lock();
             if st.muxers.iter().any(|m| same_mux(m, mux)) {
                 return;
             }
             st.muxers.push(mux.clone());
+            // Topics that went idle before the swarm knew a runtime still wait for their GC.
+            self.inner.start_gc(&mut st);
             st.topics
                 .iter()
                 .filter(|(_, t)| t.is_active)
@@ -413,19 +436,21 @@ impl WakeupSwarm {
                 .collect::<Vec<_>>()
         };
         let mut pairs = mux.pair(PROTOCOL, None);
-        let inner = self.inner.clone();
-        let handle = mux.clone();
-        tokio::spawn(async move {
+        let stream = Registered {
+            inner: self.inner.clone(),
+            mux: mux.clone(),
+        };
+        // The task owns `stream`, so a runtime that shuts down removes it with the task.
+        runtime.spawn(async move {
             loop {
                 tokio::select! {
                     req = pairs.recv() => match req {
-                        Some(req) => inner.on_pair(&handle, req),
+                        Some(req) => stream.inner.on_pair(&stream.mux, req),
                         None => break,
                     },
-                    _ = handle.closed() => break,
+                    _ = stream.mux.closed() => break,
                 }
             }
-            inner.remove_stream(&handle);
         });
         for id in active_topics {
             self.inner.open(&id, mux, true);
@@ -453,8 +478,9 @@ struct Inner {
     state: Mutex<State>,
     onwakeup: OnWakeup,
     gc_tick: Duration,
-    gc_running: AtomicBool,
     gc_wake: Notify,
+    /// The first runtime this swarm saw, for calls from threads without one.
+    runtime: OnceLock<Handle>,
 }
 
 #[derive(Default)]
@@ -462,6 +488,20 @@ struct State {
     topics: HashMap<[u8; 32], Topic>,
     muxers: Vec<Mux>,
     gc: Vec<[u8; 32]>,
+    /// The running `gc_loop`; it clears this under the lock before it exits.
+    gc_task: Option<JoinHandle<()>>,
+}
+
+/// Keeps a mux in `State::muxers` for as long as its pair task lives.
+struct Registered {
+    inner: Arc<Inner>,
+    mux: Mux,
+}
+
+impl Drop for Registered {
+    fn drop(&mut self) {
+        self.inner.remove_stream(&self.mux);
+    }
 }
 
 struct Topic {
@@ -529,6 +569,23 @@ impl Inner {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The caller's runtime, else the first one this swarm saw.
+    fn runtime(&self) -> Option<Handle> {
+        match Handle::try_current() {
+            Ok(current) => {
+                self.runtime.get_or_init(|| current.clone());
+                Some(current)
+            }
+            Err(_) => self.runtime.get().cloned(),
+        }
+    }
+
+    /// Call before changing any state, so a panic here leaves nothing half registered.
+    fn expect_runtime(&self) -> Handle {
+        self.runtime()
+            .expect("WakeupSwarm: no Tokio runtime on this thread or in any earlier use")
+    }
+
     fn apply(self: &Arc<Self>, id: Option<&[u8; 32]>, effect: Effect) {
         if effect.open
             && let Some(id) = id
@@ -558,6 +615,7 @@ impl Inner {
         let Some(handshake_hash) = info.handshake_hash else {
             return;
         };
+        let runtime = self.expect_runtime();
         let (proof, active) = {
             let st = self.lock();
             let Some(topic) = st.topics.get(id) else {
@@ -603,7 +661,11 @@ impl Inner {
             topic.pending.push(peer.clone());
             topic.by_stream.push((mux.clone(), peer.clone()));
         }
-        tokio::spawn(drive(self.clone(), *id, peer, channel));
+        let task = runtime.spawn(drive(self.clone(), *id, peer.clone(), channel));
+        // A shut-down runtime drops the task at once: do not keep a peer nothing drives.
+        if task.is_finished() && peer.is_pending() {
+            self.remove_peer(id, &peer);
+        }
     }
 
     fn on_pair(self: &Arc<Self>, mux: &Mux, request: PairRequest) {
@@ -828,9 +890,19 @@ impl Inner {
         }
         if st.gc.is_empty() {
             self.gc_wake.notify_one();
-        } else if !self.gc_running.load(Ordering::Relaxed) {
-            self.gc_running.store(true, Ordering::Relaxed);
-            tokio::spawn(gc_loop(self.clone()));
+        } else {
+            self.start_gc(st);
+        }
+    }
+
+    /// Runs `gc_loop` while topics wait. Without any runtime yet they wait for the first
+    /// `add_stream`, which needs one; until then no stream can hold them open.
+    fn start_gc(self: &Arc<Self>, st: &mut State) {
+        if st.gc.is_empty() || st.gc_task.as_ref().is_some_and(|task| !task.is_finished()) {
+            return;
+        }
+        if let Some(runtime) = self.runtime() {
+            st.gc_task = Some(runtime.spawn(gc_loop(self.clone())));
         }
     }
 
@@ -839,10 +911,6 @@ impl Inner {
         let mut doomed = Vec::new();
         {
             let mut st = self.lock();
-            if st.gc.is_empty() {
-                self.gc_running.store(false, Ordering::Relaxed);
-                return;
-            }
             for id in st.gc.clone() {
                 if let Some(topic) = st.topics.get_mut(&id) {
                     topic.idle_ticks += 1;
@@ -898,9 +966,9 @@ async fn gc_loop(inner: Arc<Inner>) {
     loop {
         let notified = inner.gc_wake.notified();
         {
-            let st = inner.lock();
+            let mut st = inner.lock();
             if st.gc.is_empty() {
-                inner.gc_running.store(false, Ordering::Relaxed);
+                st.gc_task = None;
                 return;
             }
         }
